@@ -11,7 +11,17 @@ services:
       # Suppress Wine debug noise.
       - WINEDEBUG=-all
       - TZ=America/Los_Angeles
+      # Reach mtgo-db over Docker DNS
+      - PGHOST=postgres
+      - PGPORT=5432
     volumes:
       - .:/workspace
     working_dir: /workspace
     command: /bin/bash
+    networks:
+      - mtgo-db-shared
+
+networks:
+  mtgo-db-shared:
+    external: true
+    name: mtgo-db-shared
