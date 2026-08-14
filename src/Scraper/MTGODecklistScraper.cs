@@ -95,9 +95,28 @@ public static class MTGODecklistScraper
         return null;
       }
 
-      var finalUrl = response.RequestMessage?.RequestUri?.ToString();
-      if (finalUrl != url && finalUrl != url + "/")
+      var finalUri = response.RequestMessage?.RequestUri;
+      string? finalUrl = finalUri?.ToString();
+      bool sameUrl = string.Equals(
+        finalUrl?.TrimEnd('/'),
+        url.TrimEnd('/'),
+        StringComparison.OrdinalIgnoreCase);
+
+      if (!sameUrl)
       {
+        // MTGO redirects historical pages without published decklists to the
+        // decklist index. Treat that as an empty, retryable page rather than
+        // as an HTTP failure; the page may still expose event metadata in a
+        // browser or become populated on a later polling pass.
+        if (finalUri?.AbsolutePath.TrimEnd('/') == "/decklists")
+        {
+          Log.Trace(
+            "MTGO.com redirected unpublished League page {Url} to {FinalUrl}.",
+            url,
+            finalUrl);
+          return new JObject { ["decklists"] = new JArray() };
+        }
+
         Log.Trace("Redirected from {Url} to {FinalUrl}. Skipping.", url, finalUrl);
         return null;
       }

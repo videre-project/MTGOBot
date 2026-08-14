@@ -31,7 +31,8 @@ public class GoldfishScraper
 
   public record LeagueData(
     string? MtgoUrl,
-    Dictionary<string, LeagueDeckRow> RowsByPlayer);
+    Dictionary<string, LeagueDeckRow> RowsByPlayer,
+    int RawDeckRowCount);
 
   private static readonly HttpClient _httpClient = new HttpClient(new HttpClientHandler
   {
@@ -405,8 +406,9 @@ public class GoldfishScraper
     var table = doc.QuerySelectorAll("table.table-tournament")
       .FirstOrDefault(t => t.QuerySelector("th")?.TextContent.Contains("Place", StringComparison.OrdinalIgnoreCase) == true);
     var rowsByPlayer = new Dictionary<string, LeagueDeckRow>(StringComparer.OrdinalIgnoreCase);
+    int rawDeckRowCount = 0;
 
-    if (table == null) return new LeagueData(mtgoUrl, rowsByPlayer);
+    if (table == null) return new LeagueData(mtgoUrl, rowsByPlayer, rawDeckRowCount);
 
     foreach (var row in table.QuerySelectorAll("tr").Where(r => r.GetAttribute("style") != "display: none;"))
     {
@@ -424,6 +426,7 @@ public class GoldfishScraper
       int deckId = int.Parse(idMatch.Groups["id"].Value);
       string label = deckLink.TextContent.Trim();
       string player = playerLink.TextContent.Trim();
+      rawDeckRowCount++;
       string record = NormalizeRecord(cells[0].TextContent);
       string? fallback = label.Split(' ').Length > 1 ? string.Join(" ", label.Split(' ').Skip(1)) : null;
       int? archetypeId = archetypes.ContainsKey(label)
@@ -436,7 +439,7 @@ public class GoldfishScraper
       rowsByPlayer[player] = new LeagueDeckRow(deckId, label, player, record, archetype, archetypeId);
     }
 
-    return new LeagueData(mtgoUrl, rowsByPlayer);
+    return new LeagueData(mtgoUrl, rowsByPlayer, rawDeckRowCount);
 
     static string NormalizeRecord(string? value)
     {
