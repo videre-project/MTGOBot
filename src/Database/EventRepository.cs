@@ -164,36 +164,202 @@ public class EventRepository
     }
   }
 
-  public sealed class LeagueImportStatus
-  {
-    public int EventId { get; set; }
-    public int DeckCount { get; set; }
-  }
-
-  public static async Task<LeagueImportStatus?> GetLeagueImportStatus(
+  /// <summary>
+  /// Finds an existing League event by deck IDs when the source event ID has
+  /// changed between publications. Deck IDs are globally unique, so this is
+  /// a safer fallback than matching only on format and date (which can have
+  /// multiple League publications).
+  /// </summary>
+  public static async Task<int?> FindLeagueEventByDeckIdsAsync(
+    IEnumerable<int> deckIds,
     FormatType format,
     DateTime date)
   {
+    int[] ids = deckIds.Distinct().ToArray();
+    if (ids.Length == 0)
+      return null;
+
     using (var connection = GetConnection())
     {
-      return await connection.QuerySingleOrDefaultAsync<LeagueImportStatus>(@"
-        SELECT
-          e.id AS EventId,
-          COUNT(DISTINCT d.id)::int AS DeckCount
-        FROM Events e
-        LEFT JOIN Decks d ON d.event_id = e.id
-        WHERE e.kind = CAST(@Kind AS EventType)
+      return await connection.ExecuteScalarAsync<int?>(@"
+        SELECT d.event_id
+        FROM Decks d
+        JOIN Events e ON e.id = d.event_id
+        WHERE d.id = ANY(@DeckIds)
+          AND e.kind = CAST(@Kind AS EventType)
           AND e.format = CAST(@Format AS FormatType)
           AND e.date = @Date
-        GROUP BY e.id
-        ORDER BY DeckCount DESC
+        GROUP BY d.event_id
+        ORDER BY COUNT(*) DESC
         LIMIT 1
       ", new
       {
+        DeckIds = ids,
         Kind = EventType.League.ToString(),
         Format = format.ToString(),
         Date = date.Date
       });
+    }
+  }
+
+  public sealed class LeagueMergeResult
+  {
+    public int EventId { get; init; }
+    public bool EventCreated { get; init; }
+    public int DecksAdded { get; init; }
+    public int DecksPresent { get; init; }
+
+    public bool Changed => EventCreated || DecksAdded > 0;
+  }
+
+  /// <summary>
+  /// Creates or completes a League event without duplicating payload rows.
+  /// MTGO may publish a League page incrementally, so this operation is
+  /// intentionally additive and can be called repeatedly for the same event.
+  /// </summary>
+  public static async Task<LeagueMergeResult> MergeLeagueEventPayload(
+    EventEntry @event,
+    IEnumerable<PlayerEntry> players,
+    IEnumerable<StandingEntry> standings,
+    IEnumerable<DeckEntry> decklists,
+    IEnumerable<ArchetypeEntry> archetypes)
+  {
+    var playerEntries = players.ToArray();
+    var standingEntries = standings.ToArray();
+    var deckEntries = decklists.ToArray();
+    var archetypeEntries = archetypes.ToArray();
+    bool eventExists = await EventExists(@event.Id);
+    int decksAdded;
+    int decksPresent;
+
+    using (var transactionScope = new TransactionScope(
+      TransactionScopeOption.Required,
+      TimeSpan.FromMinutes(10),
+      TransactionScopeAsyncFlowOption.Enabled
+    ))
+    {
+      if (eventExists)
+        await UpdateLeagueEventEntry(@event);
+      else
+        await AddEventEntry(@event);
+
+      await AddPlayerEntries(playerEntries);
+      await AddLeagueStandingEntries(standingEntries);
+      decksAdded = await AddLeagueDeckEntries(deckEntries);
+
+      var validDeckIds = await GetDeckIdsForEventAsync(
+        @event.Id,
+        deckEntries.Select(deck => deck.Id));
+      decksPresent = validDeckIds.Count;
+
+      // If this was supposed to create a new event but every deck conflicted
+      // with another event, roll back rather than leaving an empty event row.
+      // The scraper normally resolves this case by deck ID before calling us.
+      if (!eventExists && decksAdded == 0)
+      {
+        throw new InvalidOperationException(
+          $"League event {@event.Id} had no new decklists to insert.");
+      }
+
+      await AddArchetypeEntries(
+        archetypeEntries.Where(arch => validDeckIds.Contains(arch.DeckId)));
+
+      transactionScope.Complete();
+    }
+
+    return new LeagueMergeResult
+    {
+      EventId = @event.Id,
+      EventCreated = !eventExists,
+      DecksAdded = decksAdded,
+      DecksPresent = decksPresent
+    };
+  }
+
+  private static async Task UpdateLeagueEventEntry(EventEntry @event)
+  {
+    using (var connection = GetConnection())
+    {
+      await connection.ExecuteAsync(@"
+        UPDATE Events
+        SET name = @Name,
+            date = @Date,
+            format = CAST(@Format AS FormatType),
+            kind = CAST(@Kind AS EventType),
+            rounds = GREATEST(rounds, @Rounds),
+            players = GREATEST(players, @Players)
+        WHERE id = @Id
+      ", new
+      {
+        Name = @event.Name,
+        Date = @event.Date,
+        Format = @event.Format.ToString(),
+        Kind = @event.Kind.ToString(),
+        Rounds = @event.Rounds,
+        Players = @event.Players,
+        Id = @event.Id
+      });
+    }
+  }
+
+  private static async Task AddLeagueStandingEntries(
+    IEnumerable<StandingEntry> standings)
+  {
+    using (var connection = GetConnection())
+    {
+      foreach (var standing in standings)
+      {
+        await connection.ExecuteAsync($@"
+          INSERT INTO Standings
+          VALUES {standing}
+          ON CONFLICT (event_id, player) DO UPDATE SET
+            rank = EXCLUDED.rank,
+            record = EXCLUDED.record,
+            points = EXCLUDED.points,
+            omwp = EXCLUDED.omwp,
+            gwp = EXCLUDED.gwp,
+            owp = EXCLUDED.owp
+        ");
+      }
+    }
+  }
+
+  private static async Task<int> AddLeagueDeckEntries(
+    IEnumerable<DeckEntry> decks)
+  {
+    int added = 0;
+    using (var connection = GetConnection())
+    {
+      foreach (var deck in decks)
+      {
+        added += await connection.ExecuteAsync($@"
+          INSERT INTO Decks
+          VALUES {deck}
+          ON CONFLICT (id) DO NOTHING
+        ");
+      }
+    }
+
+    return added;
+  }
+
+  private static async Task<HashSet<int>> GetDeckIdsForEventAsync(
+    int eventId,
+    IEnumerable<int> deckIds)
+  {
+    int[] ids = deckIds.Distinct().ToArray();
+    if (ids.Length == 0)
+      return [];
+
+    using (var connection = GetConnection())
+    {
+      var result = await connection.QueryAsync<int>(@"
+        SELECT id
+        FROM Decks
+        WHERE event_id = @EventId
+          AND id = ANY(@DeckIds)
+      ", new { EventId = eventId, DeckIds = ids });
+      return result.ToHashSet();
     }
   }
 

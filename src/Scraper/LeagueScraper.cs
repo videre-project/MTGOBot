@@ -47,25 +47,15 @@ public class LeagueScraper
     var startDate = DateTime.UtcNow.Date.AddDays(-days);
     int imported = 0;
     int discovered = 0;
-    int skippedExisting = 0;
 
     foreach (var format in Formats)
     {
-      int formatSkippedExisting = 0;
       try
       {
         await foreach (var candidate in GoldfishScraper.GetEventsAsync("League", format.ToString(), startDate, endDate))
         {
           if (!TryParseOfficialLeague(candidate.Name, out var parsedFormat, out var date) || parsedFormat != format)
             continue;
-
-          var existing = await EventRepository.GetLeagueImportStatus(format, date);
-          if (existing != null && existing.DeckCount > 0)
-          {
-            skippedExisting++;
-            formatSkippedExisting++;
-            continue;
-          }
 
           discovered++;
           try
@@ -87,16 +77,10 @@ public class LeagueScraper
         Log.Error("Failed to search MTGGoldfish {Format} Leagues: {Message}",
           format, ex.Message);
       }
-
-      if (formatSkippedExisting > 0)
-      {
-        Log.Debug("Skipped {Count} already-imported {Format} League publication(s).",
-          formatSkippedExisting, format);
-      }
     }
 
-    Log.Information("League update complete: discovered {Discovered}, imported {Imported}, skipped existing {SkippedExisting}.",
-      discovered, imported, skippedExisting);
+    Log.Information("League update complete: discovered {Discovered}, imported {Imported}.",
+      discovered, imported);
   }
 
   private static bool TryParseOfficialLeague(string name, out FormatType format, out DateTime date)
@@ -129,63 +113,118 @@ public class LeagueScraper
     DateTime date)
   {
     var goldfishData = await GoldfishScraper.GetLeagueDataAsync(goldfishTournamentId);
-    if (goldfishData.RowsByPlayer.Count == 0)
+    if (goldfishData.RawDeckRowCount == 0)
     {
       Log.Warning("MTGGoldfish League tournament {GoldfishId} had no deck rows.", goldfishTournamentId);
       return false;
     }
 
-    JObject? mtgoData = goldfishData.MtgoUrl != null
-      ? await MTGODecklistScraper.GetDecklistDataFromUrl(goldfishData.MtgoUrl)
-      : null;
+    if (goldfishData.MtgoUrl == null)
+    {
+      Log.Warning(
+        "MTGGoldfish League {Name} did not provide an MTGO decklist URL.",
+        name);
+      return false;
+    }
+
+    JObject? mtgoData = await MTGODecklistScraper.GetDecklistDataFromUrl(
+      goldfishData.MtgoUrl);
+    if (mtgoData == null)
+    {
+      Log.Warning(
+        "Could not load MTGO.com League page for {Name} at {Url}.",
+        name,
+        goldfishData.MtgoUrl);
+      return false;
+    }
+
     var mtgoDecks = mtgoData?["decklists"] as JArray;
 
     // No embedded decklists usually means MTGO.com has not populated this
     // League page yet. Leave it unimported so a later polling pass can retry.
     if (mtgoDecks == null || mtgoDecks.Count == 0)
     {
-      Log.Warning("MTGO.com League page for {Name} did not expose embedded decklists at {Url}.",
-        name, goldfishData.MtgoUrl ?? "(missing MTGO URL)");
-      return false;
-    }
-
-    if (mtgoDecks.Count < goldfishData.RowsByPlayer.Count)
-    {
-      Log.Warning(
-        "MTGO.com League page for {Name} exposed fewer decklists than MTGGoldfish ({MtgoCount} vs {GoldfishCount}) at {Url}; leaving it unimported for retry.",
+      Log.Trace(
+        "MTGO.com League page for {Name} currently has no embedded decklists at {Url}.",
         name,
-        mtgoDecks.Count,
-        goldfishData.RowsByPlayer.Count,
-        goldfishData.MtgoUrl ?? "(missing MTGO URL)");
+        goldfishData.MtgoUrl);
       return false;
     }
 
     int eventId = GetLeagueEventId(mtgoData, goldfishTournamentId);
-    if (await EventRepository.EventExists(eventId))
-    {
-      Log.Debug("League {Name} from MTGO.com/MTGGoldfish tournament {GoldfishId} is already imported as event {EventId}.",
-        name, goldfishTournamentId, eventId);
-      return false;
-    }
+    var rawDecks = new List<(string Player, JToken Json, int Id)>();
 
-    var players = new Dictionary<string, PlayerEntry>(StringComparer.OrdinalIgnoreCase);
-    var standings = new Dictionary<string, StandingEntry>(StringComparer.OrdinalIgnoreCase);
-    var decks = new List<DeckEntry>();
-    var archetypes = new List<ArchetypeEntry>();
-
+    // Parse once with the source-derived event ID so we can use the globally
+    // unique deck IDs to recover an existing event if the source metadata has
+    // changed since its first publication.
     foreach (var deck in mtgoDecks)
     {
       string? player = deck["player"]?.ToObject<string>()?.Trim();
       if (string.IsNullOrWhiteSpace(player))
         continue;
 
-      var deckEntry = new DeckEntry(eventId, player, deck);
-      if (deckEntry.MainBoard.Length == 0) continue;
+      try
+      {
+        var parsed = new DeckEntry(eventId, player, deck);
+        if (parsed.MainBoard.Length == 0)
+          continue;
+
+        rawDecks.Add((player, deck, parsed.Id));
+      }
+      catch (Exception ex)
+      {
+        Log.Warning("Skipping invalid decklist for {Player} in League {Name}: {Message}",
+          player, name, ex.Message);
+      }
+    }
+
+    if (rawDecks.Count == 0)
+    {
+      Log.Warning("League {Name} had no importable decklists.", name);
+      return false;
+    }
+
+    if (rawDecks.Count < goldfishData.RawDeckRowCount)
+    {
+      Log.Warning(
+        "MTGO.com League page for {Name} exposed fewer importable decklists than MTGGoldfish ({MtgoCount} vs {GoldfishCount}) at {Url}; importing the available rows and retrying later.",
+        name,
+        rawDecks.Count,
+        goldfishData.RawDeckRowCount,
+        goldfishData.MtgoUrl ?? "(missing MTGO URL)");
+    }
+
+    if (!await EventRepository.EventExists(eventId))
+    {
+      int? existingEventId = await EventRepository.FindLeagueEventByDeckIdsAsync(
+        rawDecks.Select(deck => deck.Id),
+        format,
+        date);
+      if (existingEventId.HasValue)
+      {
+        Log.Debug(
+          "Matched League {Name} to existing event {EventId} by deck IDs; source event ID was {SourceEventId}.",
+          name,
+          existingEventId.Value,
+          eventId);
+        eventId = existingEventId.Value;
+      }
+    }
+
+    var players = new Dictionary<string, PlayerEntry>(StringComparer.OrdinalIgnoreCase);
+    var standings = new Dictionary<string, StandingEntry>(StringComparer.OrdinalIgnoreCase);
+    var decks = new Dictionary<int, DeckEntry>();
+    var archetypes = new List<ArchetypeEntry>();
+
+    foreach (var rawDeck in rawDecks)
+    {
+      string player = rawDeck.Player;
+      var deckEntry = new DeckEntry(eventId, player, rawDeck.Json);
 
       players[player] = new PlayerEntry(player);
-      decks.Add(deckEntry);
+      decks[deckEntry.Id] = deckEntry;
 
-      var wins = deck["wins"];
+      var wins = rawDeck.Json["wins"];
       int? winCount = wins?["wins"]?.ToObject<int?>();
       int? lossCount = wins?["losses"]?.ToObject<int?>();
       string record = winCount.HasValue && lossCount.HasValue
@@ -205,18 +244,20 @@ public class LeagueScraper
       }
     }
 
-    if (decks.Count == 0)
-    {
-      Log.Warning("League {Name} had no importable decklists.", name);
-      return false;
-    }
+    Log.Trace(
+      "League {Name} source counts: MTGGoldfish {GoldfishRows} deck rows/{GoldfishPlayers} players; MTGO {MtgoDecklists} decklists/{MtgoPlayers} players.",
+      name,
+      goldfishData.RawDeckRowCount,
+      goldfishData.RowsByPlayer.Count,
+      rawDecks.Count,
+      players.Count);
 
     int rounds = standings.Values
       .Select(s => s.Record.Split('-').Select(int.Parse).Sum())
       .DefaultIfEmpty(5)
       .Max();
 
-    await EventRepository.AddEventPayload(
+    var result = await EventRepository.MergeLeagueEventPayload(
       new EventEntry(
         eventId,
         $"{format} League",
@@ -224,18 +265,37 @@ public class LeagueScraper
         format,
         EventType.League,
         Math.Max(5, rounds),
-        Math.Max(4, players.Count)
+        Math.Max(4, Math.Max(goldfishData.RowsByPlayer.Count, players.Count))
       ),
       players.Values,
       standings.Values,
-      [],
-      decks,
+      decks.Values,
       archetypes
     );
 
-    Log.Information("Imported League {Name} from MTGGoldfish tournament {GoldfishId} as event {EventId}.",
-      name, goldfishTournamentId, eventId);
-    return true;
+    bool complete = result.DecksPresent >= goldfishData.RawDeckRowCount;
+    if (result.Changed)
+    {
+      Log.Information(
+        "Imported/updated League {Name} from MTGGoldfish tournament {GoldfishId} as event {EventId}: added {DecksAdded} decklists ({DecksPresent} matched).",
+        name,
+        goldfishTournamentId,
+        result.EventId,
+        result.DecksAdded,
+        result.DecksPresent);
+    }
+    else if (!complete)
+    {
+      Log.Debug(
+        "League {Name} from MTGGoldfish tournament {GoldfishId} remains incomplete as event {EventId}: {DecksPresent} of {ExpectedDecks} decklists are currently available.",
+        name,
+        goldfishTournamentId,
+        result.EventId,
+        result.DecksPresent,
+        goldfishData.RawDeckRowCount);
+    }
+
+    return result.Changed;
   }
 
   private static int GetLeagueEventId(JObject? mtgoData, int goldfishTournamentId)
