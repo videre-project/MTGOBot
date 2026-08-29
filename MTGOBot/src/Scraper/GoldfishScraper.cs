@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Net.Http;
 using System.Text.RegularExpressions;
@@ -16,6 +17,9 @@ using AngleSharp.Html.Dom;
 
 using MTGOSDK.Core.Logging;
 
+using Database.Schemas;
+
+using EventDeckRow = Scraper.GoldfishHtmlParser.EventDeckRow;
 
 namespace Scraper;
 
@@ -31,8 +35,19 @@ public class GoldfishScraper
 
   public record LeagueData(
     string? MtgoUrl,
-    Dictionary<string, LeagueDeckRow> RowsByPlayer,
-    int RawDeckRowCount);
+    IReadOnlyList<LeagueDeckRow> Rows);
+
+  public record DeckContents(
+    IReadOnlyDictionary<string, int> MainBoard,
+    IReadOnlyDictionary<string, int> SideBoard);
+
+  public record ArchetypeUpdateResult(
+    int EligibleEvents,
+    int MatchedEvents,
+    int UpdatedEvents,
+    int UpdatedDecks,
+    int UnresolvedEvents,
+    int Failures);
 
   private static readonly HttpClient _httpClient = new HttpClient(new HttpClientHandler
   {
@@ -72,7 +87,7 @@ public class GoldfishScraper
         if (content.Trim().Equals("Throttled", StringComparison.OrdinalIgnoreCase) ||
             response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
         {
-          Log.Warning("MTGGoldfish throttled the request. Waiting 30s before retrying...");
+          Log.Trace("MTGGoldfish throttled {Url}; retrying after 30 seconds.", url);
           await Task.Delay(TimeSpan.FromSeconds(30));
           retryCount++;
           continue;
@@ -87,7 +102,11 @@ public class GoldfishScraper
       }
       catch (Exception e) when (e is TaskCanceledException || e is HttpRequestException)
       {
-        Log.Warning("Request to {Url} failed or timed out, retrying... (attempt {RetryCount}): {Message}", url, retryCount + 1, e.Message);
+        Log.Trace(
+          "MTGGoldfish request {Url} failed on attempt {RetryCount}: {Message}",
+          url,
+          retryCount + 1,
+          e.Message);
         retryCount++;
         await Task.Delay(TimeSpan.FromSeconds(5 * retryCount));
       }
@@ -216,12 +235,10 @@ public class GoldfishScraper
     return archetypes;
   }
 
-  public static async Task<Dictionary<string, (int Id, string Name, string Archetype, int? ArchetypeId)>> GetPlayerArchetypesAsync(string url)
+  public static async Task<IReadOnlyList<EventDeckRow>> GetPlayerArchetypesAsync(string url)
   {
-    Log.Information("Starting GetPlayerArchetypesAsync for {Url}", url);
-    var playerArchetypes = new Dictionary<string, (int Id, string Name, string Archetype, int? ArchetypeId)>();
+    var playerArchetypes = new List<EventDeckRow>();
     var archetypes = await GetEventArchetypesAsync(url);
-    Log.Information("Got {ArchetypeCount} archetypes", archetypes.Count);
 
     int pageNum = 1;
     int maxPages = 10; // Default fallback
@@ -229,31 +246,13 @@ public class GoldfishScraper
 
     while (pageNum <= maxPages)
     {
-      Log.Information("Fetching page {Page} of {MaxPages}", pageNum, maxPages);
       var pagedUrl = pageNum == 1 ? url : $"{url}?page={pageNum}";
       var doc = await GetDocumentAsync(pagedUrl);
 
-      // Select the main tournament table, which usually contains 'Place' in the first header
-      var table = doc.QuerySelectorAll("table.table-tournament")
-                     .FirstOrDefault(t => t.QuerySelector("th")?.TextContent.Contains("Place", StringComparison.OrdinalIgnoreCase) == true);
-
-      Log.Debug("Found table at page {Page}: {TableExists}", pageNum, table != null);
-      if (table == null)
-      {
-        Log.Information("No more pages found at page {Page}", pageNum);
-        break;
-      }
-
-      var rows = table.QuerySelectorAll("tr").Where(r => r.GetAttribute("style") != "display: none;");
-      var rowList = rows.ToList();
-      Log.Debug("Found {RowCount} rows on page {Page}", rowList.Count, pageNum);
-
-      // Stop if we found too few rows (likely an empty or placeholder page)
-      if (rowList.Count < 2)
-      {
-        Log.Information("Page {Page} has only {Count} rows, stopping pagination", pageNum, rowList.Count);
-        break;
-      }
+      var parsedRows = await GoldfishHtmlParser.ParseEventDeckRowsAsync(
+        doc.DocumentElement?.OuterHtml ?? "",
+        archetypes);
+      if (parsedRows.Count == 0) break;
 
       // Try to find pagination info to get actual max pages
       if (!hasMaxPages)
@@ -273,63 +272,27 @@ public class GoldfishScraper
 
             maxPages = total;
             hasMaxPages = true;
-            Log.Information("Detected {MaxPages} pages from pagination", maxPages);
           }
         }
         else
         {
           // No pagination element found - assume single page tournament
-          Log.Information("No pagination element found, assuming single page tournament");
           hasMaxPages = true;
           maxPages = 1;
         }
       }
 
-      int processedCount = 0;
       int initialPlayerCount = playerArchetypes.Count;
-      foreach (var row in rowList)
+      foreach (var row in parsedRows)
       {
-        var links = row.QuerySelectorAll("td > a").ToList();
-        if (links.Count < 3) continue;
+        if (playerArchetypes.Any(deck => deck.GoldfishDeckId == row.GoldfishDeckId))
+          continue;
 
-        var name = links[0].TextContent.Trim();
-        var player = links[1].TextContent.Trim();
-        if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(player)) continue;
-
-        // Extract deck ID: href="javascript:expand_deck(7626769)"
-        var id_uri = links[2].GetAttribute("href");
-        var match = Regex.Match(id_uri ?? "", @"\((\d+)\)");
-        int deckId = match.Success && int.TryParse(match.Groups[1].Value, out var parsedId) ? parsedId : 0;
-
-        // Archetype extraction logic:
-        // 1. If name is in archetypes, use it
-        // 2. If not, try to find a fallback by removing the first word
-        // 3. If fallback is in archetypes, use it
-        // 4. If not, use the original name
-        string? fallback = name.Split(' ').Length > 1 ? string.Join(" ", name.Split(' ').Skip(1)) : null;
-        int? archetypeId = archetypes.ContainsKey(name) ? archetypes[name] : (fallback != null && archetypes.ContainsKey(fallback) ? archetypes[fallback] : (int?)null);
-        string? archetype = archetypes.ContainsKey(name) ? name : (fallback != null && archetypes.ContainsKey(fallback) ? fallback : null);
-
-        playerArchetypes[player] = (deckId, name, archetype ?? name, archetypeId);
-        processedCount++;
-        Log.Debug("Extracted player: {Player}, name: {Name}, archetype: {Archetype}", player, name, archetype ?? name);
+        playerArchetypes.Add(row);
       }
 
-      Log.Information("Processed {Count} players on page {Page}", processedCount, pageNum);
+      if (playerArchetypes.Count == initialPlayerCount) break;
 
-      if (processedCount == 0)
-      {
-        Log.Information("No data found on page {Page}, stopping pagination", pageNum);
-        break;
-      }
-
-      if (pageNum > 1 && playerArchetypes.Count == initialPlayerCount)
-      {
-        Log.Information("No new players found on page {Page}, stopping pagination", pageNum);
-        break;
-      }
-
-      Log.Information("Processed page {Page}, total players: {Count}", pageNum, playerArchetypes.Count);
       pageNum++;
 
       // Rate limiting: wait between paginated requests
@@ -337,16 +300,14 @@ public class GoldfishScraper
     }
 
     // For unmatched decks, fetch individual deck pages.
-    Log.Information("Fetching individual deck pages for {UnmatchedCount} unmatched players", playerArchetypes.Count(p => p.Value.ArchetypeId == null));
-    foreach (var player in playerArchetypes.Keys.ToList())
+    for (int index = 0; index < playerArchetypes.Count; index++)
     {
-      var data = playerArchetypes[player];
-      if (data.Id > 0 && data.ArchetypeId == null)
+      var data = playerArchetypes[index];
+      if (data.GoldfishDeckId > 0 && data.ArchetypeId == null)
       {
         try
         {
-          Log.Debug("Fetching deck page for {Player} (deck {DeckId})", player, data.Id);
-          var deckDoc = await GetDeckWidgetDocumentAsync(data.Id);
+          var deckDoc = await GetDeckWidgetDocumentAsync(data.GoldfishDeckId);
           var info = deckDoc.QuerySelector("p.deck-container-information");
           var archLink = info?.QuerySelectorAll("a").FirstOrDefault(l => l.GetAttribute("href").Contains("/archetype/"));
 
@@ -354,13 +315,20 @@ public class GoldfishScraper
           {
             string archName = archLink.TextContent.Trim();
             int? archId = (archName != null && archetypes.TryGetValue(archName, out int id)) ? id : (int?)null;
-            playerArchetypes[player] = (data.Id, data.Name, archName ?? "", archId);
-            Log.Debug("Found archetype {Archetype} for {Player}", archName, player);
+            playerArchetypes[index] = data with
+            {
+              Archetype = archName ?? "",
+              ArchetypeId = archId
+            };
           }
         }
         catch (Exception ex)
         {
-          Log.Warning("Failed to fetch deck {DeckId} for player {Player}: {Message}", data.Id, player, ex.Message);
+          Log.Trace(
+            "Could not inspect MTGGoldfish deck {DeckId} for {Player}: {Message}",
+            data.GoldfishDeckId,
+            data.Player,
+            ex.Message);
         }
       }
 
@@ -371,16 +339,117 @@ public class GoldfishScraper
     return playerArchetypes;
   }
 
+  /// <summary>
+  /// Matches MTGO decks to Goldfish rows without requiring the display names
+  /// to agree. Goldfish can publish a player as Anonymous, so names are only
+  /// the first matching signal; placement and exact deck contents are stable
+  /// fallbacks.
+  /// </summary>
+  private static async Task<Dictionary<int, EventDeckRow>> MatchEventDecksAsync(
+    IEnumerable<DeckEntry> mtgoDecks,
+    IEnumerable<EventDeckRow> goldfishRows,
+    IReadOnlyDictionary<string, int> standingRanks,
+    string eventName)
+  {
+    var allMtgo = mtgoDecks.ToArray();
+    var allGoldfish = goldfishRows
+      .Where(row => row.GoldfishDeckId > 0)
+      .ToArray();
+    var allMtgoCandidates = allMtgo.Select(deck =>
+      new GoldfishDeckMatcher.DeckCandidate(
+        deck.Id,
+        deck.Player,
+        standingRanks.TryGetValue(deck.Player, out int rank) ? rank : null));
+    var allGoldfishCandidates = allGoldfish.Select(row =>
+      new GoldfishDeckMatcher.DeckCandidate(
+        row.GoldfishDeckId,
+        row.Player,
+        row.Place));
+
+    var matchedIds = new Dictionary<int, int>(
+      GoldfishDeckMatcher.Match(allMtgoCandidates, allGoldfishCandidates));
+    var unmatchedMtgo = allMtgo
+      .Where(deck => !matchedIds.ContainsKey(deck.Id))
+      .ToArray();
+    var unmatchedGoldfish = allGoldfish
+      .Where(row => !matchedIds.Values.Contains(row.GoldfishDeckId))
+      .ToArray();
+
+    if (unmatchedMtgo.Length == 0 || unmatchedGoldfish.Length == 0)
+      return ToRows(matchedIds, allGoldfish);
+
+    // Finally compare the complete mainboard/sideboard export. Do not force
+    // a match when multiple lists are identical; that would attach a valid
+    // archetype to the wrong deck ID.
+    var goldfishFingerprints = new Dictionary<int, string>();
+    foreach (var row in unmatchedGoldfish)
+    {
+      try
+      {
+        var contents = await GetDeckContentsAsync(row.GoldfishDeckId);
+        string fingerprint = GoldfishDeckMatcher.Fingerprint(
+          contents.MainBoard.Select(card => (card.Key, card.Value)),
+          contents.SideBoard.Select(card => (card.Key, card.Value)));
+        if (contents.MainBoard.Count > 0)
+          goldfishFingerprints[row.GoldfishDeckId] = fingerprint;
+        await Task.Delay(TimeSpan.FromSeconds(2));
+      }
+      catch (Exception ex)
+      {
+        Log.Trace(
+          "Could not compare MTGGoldfish deck {DeckId} in {Event}: {Message}",
+          row.GoldfishDeckId,
+          eventName,
+          ex.Message);
+      }
+    }
+
+    var contentMtgoCandidates = unmatchedMtgo.Select(deck =>
+      new GoldfishDeckMatcher.DeckCandidate(
+        deck.Id,
+        deck.Player,
+        standingRanks.TryGetValue(deck.Player, out int rank) ? rank : null,
+        Fingerprint: GoldfishDeckMatcher.Fingerprint(
+          deck.MainBoard.Select(card => (card.Name, card.Quantity)),
+          deck.SideBoard.Select(card => (card.Name, card.Quantity)))));
+    var contentGoldfishCandidates = unmatchedGoldfish
+      .Where(row => goldfishFingerprints.ContainsKey(row.GoldfishDeckId))
+      .Select(row => new GoldfishDeckMatcher.DeckCandidate(
+        row.GoldfishDeckId,
+        row.Player,
+        row.Place,
+        Fingerprint: goldfishFingerprints[row.GoldfishDeckId]));
+
+    foreach (var pair in GoldfishDeckMatcher.Match(
+      contentMtgoCandidates,
+      contentGoldfishCandidates))
+    {
+      matchedIds[pair.Key] = pair.Value;
+    }
+
+    return ToRows(matchedIds, allGoldfish);
+
+    static Dictionary<int, EventDeckRow> ToRows(
+      IReadOnlyDictionary<int, int> matchedIds,
+      IEnumerable<EventDeckRow> rows)
+    {
+      var rowsById = rows.ToDictionary(row => row.GoldfishDeckId);
+      return matchedIds
+        .Where(pair => rowsById.ContainsKey(pair.Value))
+        .ToDictionary(pair => pair.Key, pair => rowsById[pair.Value]);
+    }
+  }
+
   public static async Task<LeagueData> GetLeagueDataAsync(int tournamentId)
   {
     string goldfishTournamentUrl = $"https://www.mtggoldfish.com/tournament/{tournamentId}";
-    var doc = await GetDocumentAsync(goldfishTournamentUrl);
-    var mtgoUrl = doc.QuerySelectorAll("a")
+    var firstPage = await GetDocumentAsync(goldfishTournamentUrl);
+    var mtgoUrl = firstPage.QuerySelectorAll("a")
       .Select(a => a.GetAttribute("href"))
       .FirstOrDefault(href => href?.Contains("mtgo.com/decklist/", StringComparison.OrdinalIgnoreCase) == true);
 
     var archetypes = new Dictionary<string, int>();
-    var breakdown = doc.QuerySelectorAll("table")
+    var breakdown = firstPage.QuerySelectorAll("table")
       .FirstOrDefault(t =>
       {
         var headers = t.QuerySelectorAll("th")
@@ -403,43 +472,75 @@ public class GoldfishScraper
       }
     }
 
-    var table = doc.QuerySelectorAll("table.table-tournament")
-      .FirstOrDefault(t => t.QuerySelector("th")?.TextContent.Contains("Place", StringComparison.OrdinalIgnoreCase) == true);
-    var rowsByPlayer = new Dictionary<string, LeagueDeckRow>(StringComparer.OrdinalIgnoreCase);
-    int rawDeckRowCount = 0;
-
-    if (table == null) return new LeagueData(mtgoUrl, rowsByPlayer, rawDeckRowCount);
-
-    foreach (var row in table.QuerySelectorAll("tr").Where(r => r.GetAttribute("style") != "display: none;"))
+    var rows = new List<LeagueDeckRow>();
+    var seenDeckIds = new HashSet<int>();
+    for (int page = 1; page <= 100; page++)
     {
-      var cells = row.QuerySelectorAll("td").ToList();
-      if (cells.Count < 3) continue;
+      IDocument doc;
+      try
+      {
+        if (page == 1)
+        {
+          doc = firstPage;
+        }
+        else
+        {
+          await Task.Delay(TimeSpan.FromSeconds(2));
+          doc = await GetDocumentAsync($"{goldfishTournamentUrl}?page={page}");
+        }
+      }
+      catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.BadRequest)
+      {
+        break;
+      }
 
-      var deckLink = cells[1].QuerySelector("a[href*='/deck/']");
-      var playerLink = cells[2].QuerySelector("a[href*='/player/']");
-      if (deckLink == null || playerLink == null) continue;
+      var table = doc.QuerySelectorAll("table.table-tournament")
+        .FirstOrDefault(t => t.QuerySelector("th")?.TextContent.Contains("Place", StringComparison.OrdinalIgnoreCase) == true);
+      if (table == null) break;
 
-      var deckHref = deckLink.GetAttribute("href") ?? "";
-      var idMatch = Regex.Match(deckHref, @"/deck/(?<id>\d+)");
-      if (!idMatch.Success) continue;
+      int rowsBeforePage = rows.Count;
+      foreach (var row in table.QuerySelectorAll("tr").Where(r => r.GetAttribute("style") != "display: none;"))
+      {
+        var cells = row.QuerySelectorAll("td").ToList();
+        if (cells.Count < 3) continue;
 
-      int deckId = int.Parse(idMatch.Groups["id"].Value);
-      string label = deckLink.TextContent.Trim();
-      string player = playerLink.TextContent.Trim();
-      rawDeckRowCount++;
-      string record = NormalizeRecord(cells[0].TextContent);
-      string? fallback = label.Split(' ').Length > 1 ? string.Join(" ", label.Split(' ').Skip(1)) : null;
-      int? archetypeId = archetypes.ContainsKey(label)
-        ? archetypes[label]
-        : (fallback != null && archetypes.ContainsKey(fallback) ? archetypes[fallback] : (int?)null);
-      string archetype = archetypeId.HasValue
-        ? (archetypes.ContainsKey(label) ? label : fallback!)
-        : label;
+        var deckLink = cells[1].QuerySelector("a[href*='/deck/']");
+        var playerLink = cells[2].QuerySelector("a[href*='/player/']");
+        if (deckLink == null || playerLink == null) continue;
 
-      rowsByPlayer[player] = new LeagueDeckRow(deckId, label, player, record, archetype, archetypeId);
+        var deckHref = deckLink.GetAttribute("href") ?? "";
+        var idMatch = Regex.Match(deckHref, @"/deck/(?<id>\d+)");
+        if (!idMatch.Success) continue;
+
+        int deckId = int.Parse(idMatch.Groups["id"].Value);
+        if (!seenDeckIds.Add(deckId)) continue;
+
+        string label = deckLink.TextContent.Trim();
+        string player = playerLink.TextContent.Trim();
+        string record = NormalizeRecord(cells[0].TextContent);
+        string? fallback = label.Split(' ').Length > 1 ? string.Join(" ", label.Split(' ').Skip(1)) : null;
+        int? archetypeId = archetypes.ContainsKey(label)
+          ? archetypes[label]
+          : (fallback != null && archetypes.ContainsKey(fallback) ? archetypes[fallback] : (int?)null);
+        string archetype = archetypeId.HasValue
+          ? (archetypes.ContainsKey(label) ? label : fallback!)
+          : label;
+
+        rows.Add(new LeagueDeckRow(
+          deckId,
+          label,
+          player,
+          record,
+          archetype,
+          archetypeId));
+      }
+
+      // Some Goldfish pages repeat the last page instead of returning a clear
+      // end marker. Stop as soon as pagination yields no new deck IDs.
+      if (rows.Count == rowsBeforePage) break;
     }
 
-    return new LeagueData(mtgoUrl, rowsByPlayer, rawDeckRowCount);
+    return new LeagueData(mtgoUrl, rows);
 
     static string NormalizeRecord(string? value)
     {
@@ -452,20 +553,82 @@ public class GoldfishScraper
   }
 
   /// <summary>
+  /// Downloads an MTGGoldfish text deck export for exact cross-source matching.
+  /// The first block is the mainboard and the block after the blank line is the
+  /// sideboard.
+  /// </summary>
+  public static async Task<DeckContents> GetDeckContentsAsync(int deckId)
+  {
+    string text = await GetStringAsync(
+      $"https://www.mtggoldfish.com/deck/download/{deckId}");
+    var mainBoard = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    var sideBoard = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    bool sideboard = false;
+
+    foreach (string rawLine in text.Replace("\r", "").Split('\n'))
+    {
+      string line = rawLine.Trim();
+      if (line.Length == 0)
+      {
+        if (mainBoard.Count > 0) sideboard = true;
+        continue;
+      }
+
+      var match = Regex.Match(line, @"^(?<qty>\d+)\s+(?<name>.+)$");
+      if (!match.Success) continue;
+
+      int quantity = int.Parse(match.Groups["qty"].Value);
+      string name = match.Groups["name"].Value.Trim();
+      var board = sideboard ? sideBoard : mainBoard;
+      board[name] = board.TryGetValue(name, out int existing)
+        ? existing + quantity
+        : quantity;
+    }
+
+    if (mainBoard.Count == 0)
+      throw new InvalidOperationException(
+        $"MTGGoldfish deck export {deckId} did not contain a mainboard.");
+
+    return new DeckContents(mainBoard, sideBoard);
+  }
+
+  /// <summary>
   /// Updates archetype entries for events in the database.
   /// </summary>
-  public static async Task UpdateArchetypesAsync()
+  public static async Task<ArchetypeUpdateResult> UpdateArchetypesAsync()
   {
-    // Temporary backfill window to recover archetypes missed earlier this month.
-    var unlabeledEvents = await Database.EventRepository.GetUnlabeledEventsAsync(30);
+    var stopwatch = Stopwatch.StartNew();
+    // Recover archetypes missed earlier this month. The repository enforces
+    // the current-month lower bound even when this rolling window is longer.
+    var unlabeledEvents = (await Database.EventRepository
+      .GetUnlabeledEventsAsync(30))
+      .ToArray();
+    if (unlabeledEvents.Length > 0)
+    {
+      Log.Information(
+        "Starting MTGGoldfish pass for {EventCount} event(s).",
+        unlabeledEvents.Length);
+    }
+    int eligibleEvents = 0;
+    int matchedEvents = 0;
+    int updatedEvents = 0;
+    int updatedDecks = 0;
+    int unresolvedEvents = 0;
+    int failures = 0;
+
     foreach (var @event in unlabeledEvents)
     {
       try
       {
-        var decks = await Database.EventRepository.GetDecksByEventAsync(@event.Id);
-        if (decks.Count() < 4) continue;
-
-        Log.Information("Searching MTGGoldfish for event {Name} ({Date})", @event.Name, @event.Date.ToString("yyyy-MM-dd"));
+        var decks = (await Database.EventRepository
+          .GetDecksByEventAsync(@event.Id))
+          .ToArray();
+        if (decks.Length < 4)
+        {
+          unresolvedEvents++;
+          continue;
+        }
+        eligibleEvents++;
 
         // Construct the source MTGO URL to match against (mimics GetMTGOUrl)
         var sourceUrl = $"https://www.mtgo.com/decklist/{@event.Name.ToLower().Replace(" ", "-")}-{@event.Date:yyyy-MM-dd}{@event.Id}";
@@ -511,20 +674,27 @@ public class GoldfishScraper
 
         if (matchedUrl != null)
         {
-          Log.Information("Found MTGGoldfish match: {Url}", matchedUrl);
-          var archetypeMap = await GetPlayerArchetypesAsync(matchedUrl);
+          matchedEvents++;
+          var goldfishRows = await GetPlayerArchetypesAsync(matchedUrl);
+          var standingRanks = await Database.EventRepository
+            .GetStandingRanksByEventAsync(@event.Id);
+          var matchedDecks = await MatchEventDecksAsync(
+            decks,
+            goldfishRows,
+            standingRanks,
+            @event.Name);
 
           var archetypeEntries = new List<Database.Schemas.ArchetypeEntry>();
           foreach (var deck in decks)
           {
-            if (archetypeMap.TryGetValue(deck.Player, out var archData))
+            if (matchedDecks.TryGetValue(deck.Id, out var goldfishRow))
             {
               archetypeEntries.Add(new Database.Schemas.ArchetypeEntry(
-                archData.Id,
+                goldfishRow.GoldfishDeckId,
                 deck.Id,
-                archData.Name,
-                archData.Archetype,
-                archData.ArchetypeId
+                goldfishRow.Label,
+                goldfishRow.Archetype,
+                goldfishRow.ArchetypeId
               ));
             }
           }
@@ -532,25 +702,57 @@ public class GoldfishScraper
           if (archetypeEntries.Any())
           {
             await Database.EventRepository.AddArchetypeEntries(archetypeEntries);
-            Log.Information("Updated {Count} archetypes for event {EventId}", archetypeEntries.Count, @event.Id);
+            updatedEvents++;
+            updatedDecks += archetypeEntries.Count;
+            if (archetypeEntries.Count < decks.Length ||
+                archetypeEntries.All(entry => !entry.ArchetypeId.HasValue))
+            {
+              unresolvedEvents++;
+            }
           }
           else
           {
-            Log.Information("No archetypes found for event {EventId}", @event.Id);
+            unresolvedEvents++;
           }
         }
         else
         {
-          Log.Information("No MTGGoldfish match found for event {EventId}", @event.Id);
+          unresolvedEvents++;
         }
       }
       catch (Exception ex)
       {
-        Log.Error("Error updating archetypes for event {EventId}: {Message}", @event.Id, ex.Message);
+        failures++;
+        Log.Warning(
+          "MTGGoldfish update failed for {Name} #{EventId}: {Message}",
+          @event.Name,
+          @event.Id,
+          ex.Message);
       }
 
       // Rate limiting: wait between search cycles for different events
       await Task.Delay(TimeSpan.FromSeconds(2));
     }
+
+    if (eligibleEvents > 0)
+    {
+      Log.Information(
+        "MTGGoldfish pass complete: matched {MatchedEvents}/{EventCount} events, wrote {UpdatedDecks} labels across {UpdatedEvents} events; unresolved={UnresolvedEvents}, failures={Failures}, duration={DurationSeconds:F1}s.",
+        matchedEvents,
+        eligibleEvents,
+        updatedDecks,
+        updatedEvents,
+        unresolvedEvents,
+        failures,
+        stopwatch.Elapsed.TotalSeconds);
+    }
+
+    return new ArchetypeUpdateResult(
+      eligibleEvents,
+      matchedEvents,
+      updatedEvents,
+      updatedDecks,
+      unresolvedEvents,
+      failures);
   }
 }

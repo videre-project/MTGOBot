@@ -668,4 +668,35 @@ public class EventRepository
       ", new { eventId });
     }
   }
+  /// <summary>
+  /// Retrieves the unique MTGO standing rank for each player in an event.
+  /// This is source metadata used to match anonymized Goldfish rows; it does
+  /// not alter the database schema or persisted player names.
+  /// </summary>
+  public static async Task<IReadOnlyDictionary<string, int>> GetStandingRanksByEventAsync(int eventId)
+  {
+    using (var connection = GetConnection())
+    {
+      var rows = await connection.QueryAsync<StandingRankRow>(@"
+        SELECT player, rank
+        FROM Standings
+        WHERE event_id = @eventId
+          AND rank IS NOT NULL
+      ", new { eventId });
+
+      return rows
+        .GroupBy(row => row.Player, StringComparer.OrdinalIgnoreCase)
+        .Where(group => group.Count() == 1)
+        .ToDictionary(
+          group => group.Key,
+          group => group.Single().Rank!.Value,
+          StringComparer.OrdinalIgnoreCase);
+    }
+  }
+
+  private sealed class StandingRankRow
+  {
+    public string Player { get; set; } = "";
+    public int? Rank { get; set; }
+  }
 }

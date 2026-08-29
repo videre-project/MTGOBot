@@ -4,6 +4,8 @@ VisualStudioVersion = 17.5.2.0
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "MTGOBot", "MTGOBot\MTGOBot.csproj", "{5143CBCE-5D7D-4942-EE31-23691490CEF2}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "MTGOBot.Tests", "MTGOBot.Tests\MTGOBot.Tests.csproj", "{A5B6CC8B-56A7-4F7E-8D0E-5C69A5FEA1FD}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -14,6 +16,10 @@ Global
 		{5143CBCE-5D7D-4942-EE31-23691490CEF2}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{5143CBCE-5D7D-4942-EE31-23691490CEF2}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{5143CBCE-5D7D-4942-EE31-23691490CEF2}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A5B6CC8B-56A7-4F7E-8D0E-5C69A5FEA1FD}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A5B6CC8B-56A7-4F7E-8D0E-5C69A5FEA1FD}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A5B6CC8B-56A7-4F7E-8D0E-5C69A5FEA1FD}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A5B6CC8B-56A7-4F7E-8D0E-5C69A5FEA1FD}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
