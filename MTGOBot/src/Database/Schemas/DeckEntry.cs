@@ -5,11 +5,10 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 
 using Newtonsoft.Json.Linq;
-
-using MTGOSDK.API.Play.Tournaments;
 
 using Database.Types;
 using Scraper;
@@ -86,40 +85,47 @@ public struct DeckEntry
   }
 
   /// <summary>
-  /// Extracts deck entries from a Tournament.
+  /// Extracts deck entries for a persisted event and participant collection.
   /// </summary>
-  /// <param name="tournament">The instance to extract decks from.</param>
+  /// <param name="eventEntry">The persisted event metadata.</param>
+  /// <param name="participants">Players persisted from the MTGO event.</param>
   /// <returns>A collection of deck entries.</returns>
   /// <exception cref="Exception">Thrown if the API call fails.</exception>
-  public static async Task<ICollection<DeckEntry>> FromEvent(Tournament tournament)
+  public static async Task<ICollection<DeckEntry>> FromEvent(
+    EventEntry eventEntry,
+    IEnumerable<PlayerEntry> participants)
   {
-    // Create a whitelist of player IDs from the tournament's reported players.
-    var playerIds = new List<int>();
-    foreach (var player in tournament.Players)
-      playerIds.Add(player.Id);
+    var playerIds = participants.Select(player => player.Id).ToHashSet();
+    var playerNames = participants
+      .Select(player => player.Name)
+      .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
     // Extract the decklists posted on the DayBreak Census API.
     var decks = new List<DeckEntry>();
     var json = await MTGODecklistScraper.GetDecklists(
-      tournament.Id,
-      tournament.Description,
-      tournament.StartTime
+      eventEntry.Id,
+      eventEntry.Name,
+      eventEntry.Date
     );
 
     if (json == null)
     {
-      throw new Exception($"Failed to fetch decklists for event {tournament.Id}");
+      throw new Exception($"Failed to fetch decklists for event {eventEntry.Id}");
     }
 
     foreach (var deck in json)
     {
-      // Skip decks that aren't from players that participated in the event.
-      int playerId = deck["loginid"].ToObject<int>();
-      if (!playerIds.Contains(playerId))
+      int? playerId = deck["loginid"]?.ToObject<int?>();
+      string? playerName = deck["player"]?.ToObject<string>()?.Trim();
+
+      // Player IDs can be replaced by stable synthetic IDs when MTGO reuses an
+      // ID after a rename. Match either persisted identity component so the
+      // worker can reconstruct the event whitelist without a live Tournament.
+      if ((!playerId.HasValue || !playerIds.Contains(playerId.Value)) &&
+          (string.IsNullOrWhiteSpace(playerName) || !playerNames.Contains(playerName)))
         continue;
 
-      string playerName = deck["player"].ToObject<string>();
-      var deckEntry = new DeckEntry(tournament.Id, playerName, deck);
+      var deckEntry = new DeckEntry(eventEntry.Id, playerName!, deck);
       decks.Add(deckEntry);
     }
 

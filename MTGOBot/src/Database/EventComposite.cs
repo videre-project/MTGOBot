@@ -11,7 +11,6 @@ using MTGOSDK.API.Play;
 using MTGOSDK.API.Play.Tournaments;
 
 using Database.Schemas;
-using Database.Types;
 
 
 namespace Database;
@@ -24,7 +23,6 @@ public struct EventComposite
   public ICollection<PlayerEntry>   players   = new List<PlayerEntry>();
   public ICollection<StandingEntry> standings =  new List<StandingEntry>();
   public ICollection<MatchEntry>    matches   => standings.SelectMany(s => s.Matches).ToList();
-  public ICollection<DeckEntry>     decklists =  new List<DeckEntry>();
 
   public string DisplayName => m_tournament.ToString();
 
@@ -40,12 +38,6 @@ public struct EventComposite
     this.@event = new EventEntry(tournament);
     this.players = PlayerEntry.FromEvent(tournament, this.players);
     this.standings = StandingEntry.FromEvent(tournament, this.standings);
-
-    // Get decklists from local server (proxies the Daybreak census API)
-    this.decklists =
-      EventEntry.GetEventType(tournament) != EventType.Preliminary
-        ? DeckEntry.FromEvent(tournament).Result
-        : new List<DeckEntry>();
   }
 
   public EventComposite(int eventId)
@@ -59,6 +51,5 @@ public struct EventComposite
       $"  Players:   {players.Count}",
       $"  Standings: {standings.Count}",
       $"  Matches:   {matches.Count}",
-      $"  Decklists: {decklists.Count}",
     });
 }

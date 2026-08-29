@@ -194,7 +194,7 @@ public class BotClient : DLRWrapper<Client>, IDisposable
 
       // Process the event queue. This will return true if there are events
       var queue = new EventQueue();
-      bool hasEventsProcessed = await queue.ProcessQueue(this);
+      await queue.ProcessQueue(this);
       if (!PollIdle) break;
 
       // Clear any small object caches to prevent memory leaks on the client.
@@ -262,17 +262,6 @@ public class BotClient : DLRWrapper<Client>, IDisposable
       {
         Log.Information("Events still in queue, waiting before retrying...");
         waitTime = TimeSpan.FromMinutes(5);
-      }
-
-      if (hasEventsProcessed || Uptime < TimeSpan.FromMinutes(5))
-      {
-        //
-        // Check every 10 minutes until archetypes are updated for all processed
-        // events. This can take between 20-30 minutes for all external sources
-        // to be updated.
-        //
-        await Scraper.GoldfishScraper.UpdateArchetypesAsync();
-        await Scraper.LeagueScraper.UpdateAsync();
       }
 
       // If we are waiting for a significant amount of time, we should dispose

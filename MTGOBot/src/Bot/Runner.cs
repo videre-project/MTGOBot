@@ -54,7 +54,11 @@ public class Runner
   {
     // Run the runner factory if '--runner <name>' is passed as a CLI argument.
     var cargs = Environment.GetCommandLineArgs();
-    if(cargs.SkipWhile((s, i) => s != "--runner" || cargs[i + 1] != name).Any())
+    bool isSelectedRunner = Enumerable.Range(0, Math.Max(0, cargs.Length - 1))
+      .Any(i => cargs[i].Equals("--runner", StringComparison.OrdinalIgnoreCase) &&
+                cargs[i + 1].Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    if (isSelectedRunner)
     {
       lambda = new Action(() =>
       {

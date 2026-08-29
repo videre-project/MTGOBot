@@ -3,8 +3,6 @@ services:
     image: videreproject/mtgosdk:headless
     container_name: mtgobot
     restart: unless-stopped
-    stdin_open: true
-    tty: true
     environment:
       # Disable MTGO GUI for bot execution
       - DISPLAY=:99
@@ -17,7 +15,8 @@ services:
     volumes:
       - .:/workspace
     working_dir: /workspace
-    command: /bin/bash
+    entrypoint: ["/usr/local/bin/xvfb-entrypoint.sh"]
+    command: ["wine-run", "MTGOBot/MTGOBot.csproj"]
     networks:
       - mtgo-db-shared
 

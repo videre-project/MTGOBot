@@ -7,8 +7,14 @@ using System;
 
 using Microsoft.Extensions.Logging;
 using MTGOSDK.Core.Logging;
+using MTGOSDK.Core.Security;
 
 using Bot;
+
+
+// Every runner uses the same database configuration, including workers that
+// never construct a BotClient.
+DotEnv.LoadFile();
 
 
 //
@@ -44,8 +50,9 @@ ILoggerFactory factory = LoggerFactory.Create(builder =>
 });
 LoggerBase.SetFactoryInstance(factory);
 
-// Starts the MTGO Bot in a new subprocess.
-var bot = new Runner("BotClient", async () =>
+// Define each independently supervised workload. Only the factory selected by
+// '--runner <name>' executes in a child process.
+var botRunner = new Runner("BotClient", async () =>
 {
   // Main entry point for the MTGO Bot.
   using (var client = new BotClient(!norestart, pollIdle, loggerFactory: factory))
@@ -60,10 +67,25 @@ var bot = new Runner("BotClient", async () =>
     Environment.Exit(99);
   }
 });
-bot.Start();
+
+var decklistRunner = new Runner("DecklistWorker", async () =>
+{
+  await new DecklistWorker().RunAsync();
+});
+
+var goldfishRunner = new Runner("GoldfishWorker", async () =>
+{
+  await new GoldfishWorker().RunAsync();
+});
 
 // Subscribe to the runner exit event to exit the program cleanly.
-bot.OnExitRequested += () => Environment.Exit(0);
+botRunner.OnExitRequested += () => Environment.Exit(0);
+decklistRunner.OnExitRequested += () => Environment.Exit(0);
+goldfishRunner.OnExitRequested += () => Environment.Exit(0);
+
+botRunner.Start();
+decklistRunner.Start();
+goldfishRunner.Start();
 
 // If provided a console, block the main thread until a key is pressed.
 if (!Console.IsInputRedirected && Console.KeyAvailable)
@@ -71,3 +93,5 @@ if (!Console.IsInputRedirected && Console.KeyAvailable)
   Log.Information("Press any key to exit.");
   Console.ReadKey();
 }
+
+return 0;
