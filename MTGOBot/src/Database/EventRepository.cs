@@ -6,8 +6,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
-using System.Transactions;
 
 using Dapper;
 using Npgsql;
@@ -119,6 +119,10 @@ public class EventRepository
   /// </remarks>
   private static NpgsqlConnection GetConnection() => dataSource.OpenConnection();
 
+  internal static async Task<NpgsqlConnection> GetConnectionAsync(
+    CancellationToken cancellationToken = default) =>
+    await dataSource.OpenConnectionAsync(cancellationToken);
+
   /// <summary>
   /// Waits until a database connection can be established, retrying on socket
   /// errors (e.g. pgpool not yet ready after system restart).
@@ -155,12 +159,89 @@ public class EventRepository
   {
     using (var connection = GetConnection())
     {
-      return await connection.ExecuteScalarAsync<bool>($@"
-        SELECT EXISTS (
-          SELECT 1 FROM Events
-          WHERE id = {eventId}
-        )
+      return await EventExists(connection, transaction: null, eventId);
+    }
+  }
+
+  private static Task<bool> EventExists(
+    NpgsqlConnection connection,
+    NpgsqlTransaction? transaction,
+    int eventId) =>
+    connection.ExecuteScalarAsync<bool>(@"
+      SELECT EXISTS (
+        SELECT 1 FROM Events
+        WHERE id = @EventId
+      )
+    ", new { EventId = eventId }, transaction);
+
+  public static async Task<EventEntry?> GetEventAsync(int eventId)
+  {
+    using (var connection = GetConnection())
+    {
+      var events = await connection.QueryAsync<EventEntry>(@"
+        SELECT *
+        FROM Events
+        WHERE id = @EventId
+      ", new { EventId = eventId });
+      return events.Select(@event => (EventEntry?)@event).SingleOrDefault();
+    }
+  }
+
+  /// <summary>
+  /// Returns current-month normal MTGO events whose decklists have not yet been
+  /// imported. Preliminary events intentionally have no published decklists,
+  /// while Leagues are reconciled by the League scraper. Limiting recovery to
+  /// the current month avoids treating legacy database rows as worker jobs.
+  /// </summary>
+  public static async Task<IEnumerable<EventEntry>> GetEventsMissingDecklistsAsync()
+  {
+    using (var connection = GetConnection())
+    {
+      return await connection.QueryAsync<EventEntry>(@"
+        SELECT e.*
+        FROM Events e
+        WHERE e.kind IN (
+            'Challenge'::EventType,
+            'Showcase'::EventType,
+            'Qualifier'::EventType,
+            'Championship'::EventType
+          )
+          AND e.date >= date_trunc('month', CURRENT_DATE)
+          AND NOT EXISTS (
+            SELECT 1
+            FROM Decks d
+            WHERE d.event_id = e.id
+          )
+        ORDER BY e.date DESC, e.id DESC
       ");
+    }
+  }
+
+  public static async Task<IEnumerable<PlayerEntry>> GetEventPlayersAsync(int eventId)
+  {
+    using (var connection = GetConnection())
+    {
+      return await connection.QueryAsync<PlayerEntry>(@"
+        SELECT p.id, p.name
+        FROM Players p
+        JOIN Standings s ON s.player = p.name
+        WHERE s.event_id = @EventId
+        ORDER BY s.rank NULLS LAST, p.name
+      ", new { EventId = eventId });
+    }
+  }
+
+  public static async Task<bool> EventHasDecklistsAsync(int eventId)
+  {
+    using (var connection = GetConnection())
+    {
+      return await connection.ExecuteScalarAsync<bool>(@"
+        SELECT EXISTS (
+          SELECT 1
+          FROM Decks
+          WHERE event_id = @EventId
+        )
+      ", new { EventId = eventId });
     }
   }
 
@@ -228,26 +309,26 @@ public class EventRepository
     var standingEntries = standings.ToArray();
     var deckEntries = decklists.ToArray();
     var archetypeEntries = archetypes.ToArray();
-    bool eventExists = await EventExists(@event.Id);
     int decksAdded;
     int decksPresent;
 
-    using (var transactionScope = new TransactionScope(
-      TransactionScopeOption.Required,
-      TimeSpan.FromMinutes(10),
-      TransactionScopeAsyncFlowOption.Enabled
-    ))
+    await using var connection = await dataSource.OpenConnectionAsync();
+    await using var transaction = await connection.BeginTransactionAsync();
+    bool eventExists = await EventExists(connection, transaction, @event.Id);
+    try
     {
       if (eventExists)
-        await UpdateLeagueEventEntry(@event);
+        await UpdateLeagueEventEntry(connection, transaction, @event);
       else
-        await AddEventEntry(@event);
+        await AddEventEntry(connection, transaction, @event);
 
-      await AddPlayerEntries(playerEntries);
-      await AddLeagueStandingEntries(standingEntries);
-      decksAdded = await AddLeagueDeckEntries(deckEntries);
+      await AddPlayerEntries(connection, transaction, playerEntries);
+      await AddLeagueStandingEntries(connection, transaction, standingEntries);
+      decksAdded = await AddLeagueDeckEntries(connection, transaction, deckEntries);
 
       var validDeckIds = await GetDeckIdsForEventAsync(
+        connection,
+        transaction,
         @event.Id,
         deckEntries.Select(deck => deck.Id));
       decksPresent = validDeckIds.Count;
@@ -262,9 +343,16 @@ public class EventRepository
       }
 
       await AddArchetypeEntries(
+        connection,
+        transaction,
         archetypeEntries.Where(arch => validDeckIds.Contains(arch.DeckId)));
 
-      transactionScope.Complete();
+      await transaction.CommitAsync();
+    }
+    catch
+    {
+      await transaction.RollbackAsync();
+      throw;
     }
 
     return new LeagueMergeResult
@@ -276,12 +364,13 @@ public class EventRepository
     };
   }
 
-  private static async Task UpdateLeagueEventEntry(EventEntry @event)
+  private static async Task UpdateLeagueEventEntry(
+    NpgsqlConnection connection,
+    NpgsqlTransaction transaction,
+    EventEntry @event)
   {
-    using (var connection = GetConnection())
-    {
-      await connection.ExecuteAsync(@"
-        UPDATE Events
+    await connection.ExecuteAsync(@"
+      UPDATE Events
         SET name = @Name,
             date = @Date,
             format = CAST(@Format AS FormatType),
@@ -289,27 +378,26 @@ public class EventRepository
             rounds = GREATEST(rounds, @Rounds),
             players = GREATEST(players, @Players)
         WHERE id = @Id
-      ", new
-      {
-        Name = @event.Name,
-        Date = @event.Date,
-        Format = @event.Format.ToString(),
-        Kind = @event.Kind.ToString(),
-        Rounds = @event.Rounds,
-        Players = @event.Players,
-        Id = @event.Id
-      });
-    }
+    ", new
+    {
+      Name = @event.Name,
+      Date = @event.Date,
+      Format = @event.Format.ToString(),
+      Kind = @event.Kind.ToString(),
+      Rounds = @event.Rounds,
+      Players = @event.Players,
+      Id = @event.Id
+    }, transaction);
   }
 
   private static async Task AddLeagueStandingEntries(
+    NpgsqlConnection connection,
+    NpgsqlTransaction transaction,
     IEnumerable<StandingEntry> standings)
   {
-    using (var connection = GetConnection())
+    foreach (var standing in standings)
     {
-      foreach (var standing in standings)
-      {
-        await connection.ExecuteAsync($@"
+      await connection.ExecuteAsync($@"
           INSERT INTO Standings
           VALUES {standing}
           ON CONFLICT (event_id, player) DO UPDATE SET
@@ -319,31 +407,31 @@ public class EventRepository
             omwp = EXCLUDED.omwp,
             gwp = EXCLUDED.gwp,
             owp = EXCLUDED.owp
-        ");
-      }
+      ", transaction: transaction);
     }
   }
 
   private static async Task<int> AddLeagueDeckEntries(
+    NpgsqlConnection connection,
+    NpgsqlTransaction transaction,
     IEnumerable<DeckEntry> decks)
   {
     int added = 0;
-    using (var connection = GetConnection())
+    foreach (var deck in decks)
     {
-      foreach (var deck in decks)
-      {
-        added += await connection.ExecuteAsync($@"
+      added += await connection.ExecuteAsync($@"
           INSERT INTO Decks
           VALUES {deck}
           ON CONFLICT (id) DO NOTHING
-        ");
-      }
+      ", transaction: transaction);
     }
 
     return added;
   }
 
   private static async Task<HashSet<int>> GetDeckIdsForEventAsync(
+    NpgsqlConnection connection,
+    NpgsqlTransaction transaction,
     int eventId,
     IEnumerable<int> deckIds)
   {
@@ -351,16 +439,13 @@ public class EventRepository
     if (ids.Length == 0)
       return [];
 
-    using (var connection = GetConnection())
-    {
-      var result = await connection.QueryAsync<int>(@"
+    var result = await connection.QueryAsync<int>(@"
         SELECT id
         FROM Decks
         WHERE event_id = @EventId
           AND id = ANY(@DeckIds)
-      ", new { EventId = eventId, DeckIds = ids });
-      return result.ToHashSet();
-    }
+    ", new { EventId = eventId, DeckIds = ids }, transaction);
+    return result.ToHashSet();
   }
 
   /// <summary>
@@ -368,9 +453,9 @@ public class EventRepository
   /// </summary>
   /// <param name="entry">The EventComposite instance to pull records from.</param>
   /// <remarks>
-  /// This method is wrapped in a transaction scope to ensure that all records
-  /// are added atomically. If any of the records fail to be added, the entire
-  /// transaction will be rolled back.
+  /// This method uses one database connection and a local transaction to ensure
+  /// that all records are added atomically. If any record fails, the entire
+  /// transaction is rolled back.
   /// <para/>
   /// Usage of this method is preferred over usage of individual Add* methods in
   /// this class when adding a new event and its associated records to the
@@ -384,7 +469,7 @@ public class EventRepository
       entry.players,
       entry.standings,
       entry.matches,
-      entry.decklists,
+      [],
       []
     );
   }
@@ -397,31 +482,86 @@ public class EventRepository
     IEnumerable<DeckEntry> decklists,
     IEnumerable<ArchetypeEntry> archetypes)
   {
+    var playerEntries = players.ToArray();
+    var standingEntries = standings.ToArray();
+    var matchEntries = matches.ToArray();
+    var deckEntries = decklists.ToArray();
+    var archetypeEntries = archetypes.ToArray();
+
     Log.Information(
       "Adding event {Name} #{Id}: Players={Players}, Standings={Standings}, Matches={Matches}, Decklists={Decklists}, Archetypes={Archetypes}",
       @event.Name,
       @event.Id,
-      players.Count(),
-      standings.Count(),
-      matches.Count(),
-      decklists.Count(),
-      archetypes.Count()
+      playerEntries.Length,
+      standingEntries.Length,
+      matchEntries.Length,
+      deckEntries.Length,
+      archetypeEntries.Length
     );
 
-    using (var transactionScope = new TransactionScope(
-      TransactionScopeOption.Required,
-      TimeSpan.FromMinutes(10),
-      TransactionScopeAsyncFlowOption.Enabled
-    ))
+    await using var connection = await dataSource.OpenConnectionAsync();
+    await using var transaction = await connection.BeginTransactionAsync();
+    try
     {
-      await AddEventEntry(@event);
-      await AddPlayerEntries(players);
-      await AddStandingEntries(standings);
-      await AddMatchEntries(matches);
-      await AddDeckEntries(decklists);
-      await AddArchetypeEntries(archetypes);
+      await AddEventEntry(connection, transaction, @event);
+      await AddPlayerEntries(connection, transaction, playerEntries);
+      await AddStandingEntries(connection, transaction, standingEntries);
+      await AddMatchEntries(connection, transaction, matchEntries);
+      await AddDeckEntries(connection, transaction, deckEntries);
+      await AddArchetypeEntries(connection, transaction, archetypeEntries);
 
-      transactionScope.Complete();
+      if (@event.Kind != EventType.Preliminary &&
+          @event.Kind != EventType.League &&
+          deckEntries.Length == 0)
+      {
+        await DatabaseNotifications.PublishAsync(
+          connection,
+          transaction,
+          DatabaseNotifications.EventAddedChannel,
+          @event.Id.ToString());
+      }
+
+      await transaction.CommitAsync();
+    }
+    catch
+    {
+      await transaction.RollbackAsync();
+      throw;
+    }
+  }
+
+  /// <summary>
+  /// Atomically inserts a complete normal-event decklist payload. Keeping the
+  /// operation all-or-nothing makes an event with zero deck rows a durable
+  /// pending-work marker.
+  /// </summary>
+  public static async Task AddEventDecklistsAsync(
+    int eventId,
+    IEnumerable<DeckEntry> decklists)
+  {
+    var deckEntries = decklists.ToArray();
+    if (deckEntries.Length == 0)
+      throw new ArgumentException("A decklist import must contain at least one deck.");
+
+    if (deckEntries.Any(deck => deck.EventId != eventId))
+      throw new ArgumentException("Every deck must belong to the requested event.");
+
+    await using var connection = await dataSource.OpenConnectionAsync();
+    await using var transaction = await connection.BeginTransactionAsync();
+    try
+    {
+      await AddDeckEntries(connection, transaction, deckEntries);
+      await DatabaseNotifications.PublishAsync(
+        connection,
+        transaction,
+        DatabaseNotifications.DecklistsAddedChannel,
+        eventId.ToString());
+      await transaction.CommitAsync();
+    }
+    catch
+    {
+      await transaction.RollbackAsync();
+      throw;
     }
   }
 
@@ -432,12 +572,18 @@ public class EventRepository
   {
     using (var connection = GetConnection())
     {
-      await connection.ExecuteAsync($@"
-        INSERT INTO Events
-        VALUES {@event}
-      ");
+      await AddEventEntry(connection, transaction: null, @event);
     }
   }
+
+  private static Task AddEventEntry(
+    NpgsqlConnection connection,
+    NpgsqlTransaction? transaction,
+    EventEntry @event) =>
+    connection.ExecuteAsync($@"
+        INSERT INTO Events
+        VALUES {@event}
+      ", transaction: transaction);
 
   /// <summary>
   /// Adds a collection of PlayerEntry instances to the database.
@@ -446,8 +592,17 @@ public class EventRepository
   {
     using (var connection = GetConnection())
     {
-      foreach(var player in players)
-      {
+      await AddPlayerEntries(connection, transaction: null, players);
+    }
+  }
+
+  private static async Task AddPlayerEntries(
+    NpgsqlConnection connection,
+    NpgsqlTransaction? transaction,
+    IEnumerable<PlayerEntry> players)
+  {
+    foreach(var player in players)
+    {
         // Try to insert with the official ID first. Either unique key can
         // already be present: id can be reused after a rename, while name can
         // appear with a different scraped id. The name is the FK target used by
@@ -457,7 +612,7 @@ public class EventRepository
           INSERT INTO Players (id, name)
           VALUES (@Id, @Name)
           ON CONFLICT DO NOTHING
-        ", player);
+        ", player, transaction);
 
         // If no rows were affected, the ID is already in the database.
         // We check if the name is also present; if not, we have a name change
@@ -466,7 +621,7 @@ public class EventRepository
         {
           bool nameExists = await connection.ExecuteScalarAsync<bool>($@"
             SELECT EXISTS(SELECT 1 FROM Players WHERE name = @Name)
-          ", player);
+          ", player, transaction);
 
           if (!nameExists)
           {
@@ -474,19 +629,19 @@ public class EventRepository
               INSERT INTO Players (id, name)
               VALUES (@Id, @Name)
               ON CONFLICT DO NOTHING
-            ", new { Id = PlayerEntry.GenerateStableId(player.Name), Name = player.Name });
+            ", new { Id = PlayerEntry.GenerateStableId(player.Name), Name = player.Name },
+            transaction);
           }
         }
 
         bool playerNameExists = await connection.ExecuteScalarAsync<bool>($@"
           SELECT EXISTS(SELECT 1 FROM Players WHERE name = @Name)
-        ", player);
+        ", player, transaction);
 
         if (!playerNameExists)
         {
           throw new Exception($"Failed to insert or find player name '{player.Name}'.");
         }
-      }
     }
   }
 
@@ -497,13 +652,21 @@ public class EventRepository
   {
     using (var connection = GetConnection())
     {
-      foreach(var standing in standings)
-      {
-        await connection.ExecuteAsync($@"
+      await AddStandingEntries(connection, transaction: null, standings);
+    }
+  }
+
+  private static async Task AddStandingEntries(
+    NpgsqlConnection connection,
+    NpgsqlTransaction? transaction,
+    IEnumerable<StandingEntry> standings)
+  {
+    foreach(var standing in standings)
+    {
+      await connection.ExecuteAsync($@"
           INSERT INTO Standings
           VALUES {standing}
-        ");
-      }
+        ", transaction: transaction);
     }
   }
 
@@ -514,13 +677,21 @@ public class EventRepository
   {
     using (var connection = GetConnection())
     {
-      foreach(var match in matches)
-      {
-        await connection.ExecuteAsync($@"
+      await AddMatchEntries(connection, transaction: null, matches);
+    }
+  }
+
+  private static async Task AddMatchEntries(
+    NpgsqlConnection connection,
+    NpgsqlTransaction? transaction,
+    IEnumerable<MatchEntry> matches)
+  {
+    foreach(var match in matches)
+    {
+      await connection.ExecuteAsync($@"
           INSERT INTO Matches
           VALUES {match}
-        ");
-      }
+        ", transaction: transaction);
     }
   }
 
@@ -531,13 +702,21 @@ public class EventRepository
   {
     using (var connection = GetConnection())
     {
-      foreach(var deck in decks)
-      {
-        await connection.ExecuteAsync($@"
+      await AddDeckEntries(connection, transaction: null, decks);
+    }
+  }
+
+  private static async Task AddDeckEntries(
+    NpgsqlConnection connection,
+    NpgsqlTransaction? transaction,
+    IEnumerable<DeckEntry> decks)
+  {
+    foreach(var deck in decks)
+    {
+      await connection.ExecuteAsync($@"
           INSERT INTO Decks
           VALUES {deck}
-        ");
-      }
+        ", transaction: transaction);
     }
   }
 
@@ -548,8 +727,17 @@ public class EventRepository
   {
     using (var connection = GetConnection())
     {
-      foreach(var arch in archetypes)
-      {
+      await AddArchetypeEntries(connection, transaction: null, archetypes);
+    }
+  }
+
+  private static async Task AddArchetypeEntries(
+    NpgsqlConnection connection,
+    NpgsqlTransaction? transaction,
+    IEnumerable<ArchetypeEntry> archetypes)
+  {
+    foreach(var arch in archetypes)
+    {
         int updatedRows = await connection.ExecuteAsync(@"
           UPDATE Archetypes
           SET
@@ -558,12 +746,12 @@ public class EventRepository
             archetype_id = @ArchetypeId,
             provider = @Provider
           WHERE deck_id = @DeckId
-        ", arch);
+        ", arch, transaction);
 
         if (updatedRows > 0)
           continue;
 
-        int insertId = await GetArchetypeInsertId(connection, arch);
+        int insertId = await GetArchetypeInsertId(connection, transaction, arch);
 
         await connection.ExecuteAsync(@"
           INSERT INTO Archetypes (id, deck_id, name, archetype, archetype_id, provider)
@@ -581,13 +769,13 @@ public class EventRepository
           arch.Archetype,
           arch.ArchetypeId,
           arch.Provider
-        });
-      }
+        }, transaction);
     }
   }
 
   private static async Task<int> GetArchetypeInsertId(
     NpgsqlConnection connection,
+    NpgsqlTransaction? transaction,
     ArchetypeEntry arch)
   {
     bool idTakenByOtherDeck = await connection.ExecuteScalarAsync<bool>(@"
@@ -597,7 +785,7 @@ public class EventRepository
         WHERE id = @Id
           AND deck_id <> @DeckId
       )
-    ", arch);
+    ", arch, transaction);
 
     if (!idTakenByOtherDeck)
       return arch.Id;
@@ -611,7 +799,7 @@ public class EventRepository
           FROM Archetypes
           WHERE id = @Id
         )
-      ", new { Id = candidate });
+      ", new { Id = candidate }, transaction);
 
       if (!candidateTaken)
         return candidate;
@@ -633,7 +821,9 @@ public class EventRepository
   }
 
   /// <summary>
-  /// Retrieves a list of events that still need archetype backfill.
+  /// Retrieves a list of current-month events that still need archetype
+  /// backfill. The rolling window can narrow that range, but never extends
+  /// recovery into a previous month.
   /// </summary>
   /// <param name="days">The number of days to look back for unresolved events.</param>
   public static async Task<IEnumerable<EventEntry>> GetUnlabeledEventsAsync(int days = 7)
@@ -645,7 +835,10 @@ public class EventRepository
         FROM Events e
         JOIN Decks d ON e.id = d.event_id
         LEFT JOIN Archetypes a ON d.id = a.deck_id
-        WHERE e.date >= CURRENT_DATE - (@days * INTERVAL '1 day')
+        WHERE e.date >= GREATEST(
+            date_trunc('month', CURRENT_DATE),
+            CURRENT_DATE - (@days * INTERVAL '1 day')
+          )
           AND e.kind <> 'League'::EventType
         GROUP BY e.id, e.name, e.date, e.format, e.kind, e.rounds, e.players
         HAVING
@@ -668,6 +861,7 @@ public class EventRepository
       ", new { eventId });
     }
   }
+
   /// <summary>
   /// Retrieves the unique MTGO standing rank for each player in an event.
   /// This is source metadata used to match anonymized Goldfish rows; it does
